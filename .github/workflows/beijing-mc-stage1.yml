@@ -1,0 +1,95 @@
+name: Beijing MC Stage 1 Data Acquisition
+
+on:
+  push:
+    branches:
+      - beijing-mc-data-stage1-20260827
+    paths:
+      - "tools/beijing_mc_stage1.py"
+      - ".github/workflows/beijing-mc-stage1.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  acquire-and-clip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      HF_XET_HIGH_PERFORMANCE: "1"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Sparse checkout acquisition code
+        uses: actions/checkout@v4
+        with:
+          ref: beijing-mc-data-stage1-20260827
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            tools
+          sparse-checkout-cone-mode: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install geospatial runtime
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            "requests>=2.32" \
+            "numpy>=2.0" \
+            "pandas>=2.2" \
+            "geopandas>=1.0" \
+            "pyogrio>=0.10" \
+            "shapely>=2.0" \
+            "pyproj>=3.6" \
+            "pyarrow>=17" \
+            "huggingface_hub>=0.34" \
+            "hf-xet>=1.1"
+
+      - name: Acquire and clip real Beijing data
+        run: python tools/beijing_mc_stage1.py
+
+      - name: Show audit summary
+        if: always()
+        run: |
+          du -sh beijing_mc_stage1 _beijing_mc_cache 2>/dev/null || true
+          find beijing_mc_stage1 -maxdepth 1 -type f -printf "%f %s bytes\n" 2>/dev/null | sort || true
+          python - <<'PY'
+          from pathlib import Path
+          import json
+          p = Path('beijing_mc_stage1/acquisition_audit.json')
+          if p.exists():
+              d = json.loads(p.read_text(encoding='utf-8'))
+              print(json.dumps({
+                  'ring_control_area_km2': d.get('ring_control_area_km2'),
+                  'cmab_selected_buildings': d.get('sources',{}).get('cmab',{}).get('selected_buildings'),
+                  'outputs': d.get('outputs',{}),
+              }, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Upload Stage-1 source bundle
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Beijing_4Ring_MC_Stage1_Source_Bundle
+          path: beijing_mc_stage1/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 7
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Beijing_4Ring_MC_Stage1_Failure_Diagnostics
+          path: |
+            beijing_mc_stage1/
+            _beijing_mc_cache/**/*.json
+            _beijing_mc_cache/**/*.txt
+          if-no-files-found: ignore
+          retention-days: 7
