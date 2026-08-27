@@ -1,0 +1,143 @@
+--- a/work/beijing_mc_stage2.py
++++ b/work/beijing_mc_stage2.py
+@@ -10,7 +10,7 @@
+ class Settings:
+     # NetEase China Edition 3.9 generation (Bedrock 1.21.120 baseline)
+     min_engine: tuple = (1, 21, 120)
+-    pack_version: tuple = (0, 4, 0)
++    pack_version: tuple = (0, 4, 1)
+     ground_y: int = -32
+     world_min_y: int = -256
+     world_max_y: int = 512
+@@ -73,6 +73,7 @@
+ 
+ T4326_32650 = Transformer.from_crs("EPSG:4326","EPSG:32650", always_xy=True)
+ T3857_4326 = Transformer.from_crs("EPSG:3857","EPSG:4326", always_xy=True)
++T32650_4326 = Transformer.from_crs("EPSG:32650","EPSG:4326", always_xy=True)
+ OX, OY = T4326_32650.transform(SETTINGS.origin_lon, SETTINGS.origin_lat)
+ 
+ def ll_to_mc_geom(g):
+@@ -504,7 +505,7 @@
+ 
+ class SRTM:
+     def __init__(self,path: Optional[Path]):
+-        self.path=path; self.arr=None
++        self.path=path; self.arr=None; self._mc_cache={}
+         if path and path.exists():
+             a=np.fromfile(path,dtype=">i2")
+             side=int(round(math.sqrt(a.size)))
+@@ -515,6 +516,17 @@
+         fx=(lon-116.0)*(self.side-1); fy=(40.0-lat)*(self.side-1)
+         x=int(np.clip(round(fx),0,self.side-1)); y=int(np.clip(round(fy),0,self.side-1))
+         v=float(self.arr[y,x]); return 0.0 if v<=-32000 else v
++    def elevation_mc(self,x:float,z:float)->float:
++        """SRTM is ~30 m resolution; cache 16 m MC cells without losing source-scale detail."""
++        if self.arr is None: return 0.0
++        key=(math.floor(float(x)/16.0),math.floor(float(z)/16.0))
++        cached=self._mc_cache.get(key)
++        if cached is not None:return cached
++        mx=key[0]*16+8; mz=key[1]*16+8
++        lon,lat=T32650_4326.transform(mx+OX, OY-mz)
++        value=self.elevation(lon,lat)
++        self._mc_cache[key]=value
++        return value
+ 
+ 
+ # ===== compiler =====
+@@ -607,12 +619,14 @@
+     return out
+ 
+ def _ground_y_at_mc(x,z,dem,origin_ground_elev):
+-    ll=mc_to_ll_geom(Point(float(x),float(z)))
+-    return SETTINGS.ground_y + round(dem.elevation(ll.x,ll.y)-origin_ground_elev)
++    if hasattr(dem,"elevation_mc"):
++        elev=dem.elevation_mc(float(x),float(z))
++    else:
++        ll=mc_to_ll_geom(Point(float(x),float(z))); elev=dem.elevation(ll.x,ll.y)
++    return SETTINGS.ground_y + round(elev-origin_ground_elev)
+ 
+-def add_polygon_surface(spool:TileSpool,g,block,dem,origin_ground_elev,y_offset=0):
+-    """Raster a polygon at terrain-following Y; one DEM sample per 1m scan run."""
+-    if g is None or g.is_empty:return 0
++def _add_polygon_surface_tiled(spool:TileSpool,g,block,dem,origin_ground_elev,y_offset=0):
++    """Fallback rasterizer for unusually large polygons, bounded to 128 m tiles."""
+     n=0; t=spool.tile
+     for tx,tz in tiles_for_geom(g,t):
+         x0,z0=tx*t,tz*t
+@@ -622,6 +636,49 @@
+             spool.add(tx,tz,f"fill {x0+a} {y} {zz} {x0+b} {y} {zz} {block}"); n+=1
+     return n
+ 
++def add_polygon_surface(spool:TileSpool,g,block,dem,origin_ground_elev,y_offset=0):
++    """Exact terrain-following polygon rasterizer optimized for small/linear GIS features.
++
++    The former implementation scanned an entire 128x128 tile once per OSM feature. Beijing has
++    33k+ road features, so that performed hundreds of millions of Python pixel probes. This
++    implementation rasterizes only each polygon's integer bounding box, then splits every run at
++    128 m construction-tile boundaries. Geometry, width and 1 m horizontal resolution are unchanged.
++    """
++    if g is None or g.is_empty:return 0
++    parts=list(g.geoms) if g.geom_type=="MultiPolygon" else ([g] if g.geom_type=="Polygon" else [])
++    if not parts:
++        return 0
++    n=0; T=spool.tile
++    for poly in parts:
++        minx,minz,maxx,maxz=poly.bounds
++        x0=math.floor(minx); z0=math.floor(minz); x1=math.ceil(maxx); z1=math.ceil(maxz)
++        w=max(1,x1-x0+1); h=max(1,z1-z0+1)
++        # Large parks/lakes are more memory-efficient when rasterized one construction tile at a time.
++        if w*h>2_000_000:
++            n+=_add_polygon_surface_tiled(spool,poly,block,dem,origin_ground_elev,y_offset)
++            continue
++        im=Image.new("1",(w,h),0); d=ImageDraw.Draw(im)
++        d.polygon([(x-x0,z-z0) for x,z in poly.exterior.coords],fill=1)
++        for hole in poly.interiors:d.polygon([(x-x0,z-z0) for x,z in hole.coords],fill=0)
++        px=im.load()
++        for j in range(h):
++            i=0
++            while i<w:
++                while i<w and not px[i,j]:i+=1
++                if i>=w:break
++                a=i
++                while i+1<w and px[i+1,j]:i+=1
++                b=i; gx1=x0+a; gx2=x0+b; gz=z0+j
++                cur=gx1
++                while cur<=gx2:
++                    tx=math.floor(cur/T); tz=math.floor(gz/T); tile_end=(tx+1)*T-1; end=min(gx2,tile_end)
++                    xm=(cur+end)/2
++                    y=_ground_y_at_mc(xm,gz,dem,origin_ground_elev)+y_offset
++                    spool.add(tx,tz,f"fill {cur} {y} {gz} {end} {y} {gz} {block}"); n+=1
++                    cur=end+1
++                i+=1
++    return n
++
+ def add_polygon(spool:TileSpool,g,block,y1,y2=None):
+     if g is None or g.is_empty:return 0
+     n=0; t=spool.tile
+@@ -798,7 +855,7 @@
+     (pack_root/"functions"/"bj4"/"slices").mkdir(parents=True,exist_ok=True)
+     (pack_root/"dimensions").mkdir(parents=True,exist_ok=True)
+     (pack_root/"metadata").mkdir(parents=True,exist_ok=True)
+-    manifest={"format_version":2,"header":{"name":"Beijing Fourth Ring 1:1 Real GIS LoD1 v0.4 (NetEase)",
++    manifest={"format_version":2,"header":{"name":"Beijing Fourth Ring 1:1 Real GIS LoD1 v0.4.1 (NetEase)",
+       "description":"1 block=1m; OSM + CMAB/GABLE/GBA individual-building LoD1; generated from clipped CMAB + OSM + SRTM with provenance audit.",
+       "uuid":str(uuid.uuid4()),"version":list(SETTINGS.pack_version),"min_engine_version":list(SETTINGS.min_engine)},
+       "modules":[{"type":"data","uuid":str(uuid.uuid4()),"version":list(SETTINGS.pack_version)}],
+@@ -947,7 +1004,7 @@
+     heights = pd.to_numeric(buildings_wgs.get("Height"), errors="coerce")
+     valid_heights = heights[(heights >= 1) & (heights <= 700)]
+     audit = {
+-        "build_version": "0.4.0",
++        "build_version": "0.4.1",
+         "target": "NetEase China Bedrock, min_engine_version 1.21.120",
+         "scale": "1 block = 1 metre horizontally and vertically",
+         "origin": {
+@@ -985,7 +1042,7 @@
+     }
+ 
+     pack_root = OUT / "Beijing_4Ring_1to1_RealGIS_BP"
+-    mcpack = OUT / "Beijing_4Ring_1to1_Netease_Bedrock_RealGIS_v0.4.mcpack"
++    mcpack = OUT / "Beijing_4Ring_1to1_Netease_Bedrock_RealGIS_v0.4.1.mcpack"
+     final_audit = compile_city(
+         pack_root,
+         mcpack,
