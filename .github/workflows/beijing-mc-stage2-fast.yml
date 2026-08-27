@@ -1,0 +1,199 @@
+name: Beijing MC Stage 2 Fast Exact Behavior Pack
+
+on:
+  push:
+    branches:
+      - beijing-mc-stage2-fast-20260827
+    paths:
+      - "tools/beijing_mc_stage2_fast.patch"
+      - ".github/workflows/beijing-mc-stage2-fast.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compile-fast-exact-pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Checkout optimized patch
+        uses: actions/checkout@v4
+        with:
+          ref: beijing-mc-stage2-fast-20260827
+          path: fast
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            tools
+          sparse-checkout-cone-mode: true
+
+      - name: Checkout audited base compiler payload
+        uses: actions/checkout@v4
+        with:
+          ref: beijing-mc-data-stage1-20260827
+          path: base
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            tools/beijing_mc_stage2_parts
+          sparse-checkout-cone-mode: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install geospatial and pack runtime
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            "numpy>=2.0" \
+            "pandas>=2.2" \
+            "geopandas>=1.0" \
+            "pyogrio>=0.10" \
+            "shapely>=2.0" \
+            "pyproj>=3.6" \
+            "pyarrow>=17" \
+            "Pillow>=10" \
+            "ijson>=3.3"
+
+      - name: Reconstruct, patch and verify compiler
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          for f in base/tools/beijing_mc_stage2_parts/part*.b64; do
+            base64 -d "$f"
+          done > work/beijing_mc_stage2.py
+          test "$(sha256sum work/beijing_mc_stage2.py | cut -d' ' -f1)" = "e2f053fdd748152b2170120b3bdef1cc12b6bfa1af5c89790e69d619eb0b4902"
+          patch -p1 < fast/tools/beijing_mc_stage2_fast.patch
+          python -m py_compile work/beijing_mc_stage2.py
+          test "$(sha256sum work/beijing_mc_stage2.py | cut -d' ' -f1)" = "65813bd717e1928139ccceaf4ca6bfca7b235f7a0aee7c41d5689ff0a3f649bd"
+          wc -c work/beijing_mc_stage2.py
+          sha256sum work/beijing_mc_stage2.py
+
+      - name: Download audited Stage-1 source bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: Beijing_4Ring_MC_Stage1_Source_Bundle
+          path: stage1
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: Firefulcar/haidian
+          run-id: 33037468035
+
+      - name: Compile full Fourth Ring RealGIS behavior pack
+        run: python work/beijing_mc_stage2.py
+
+      - name: Validate pack, command limits and provenance audit
+        run: |
+          set -euo pipefail
+          ls -lah beijing_mc_stage2_output
+          unzip -t beijing_mc_stage2_output/Beijing_4Ring_1to1_Netease_Bedrock_RealGIS_v0.4.1.mcpack
+          python - <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import re
+          import zipfile
+
+          out = pathlib.Path("beijing_mc_stage2_output")
+          pack = out / "Beijing_4Ring_1to1_Netease_Bedrock_RealGIS_v0.4.1.mcpack"
+          audit_path = out / "build_audit.json"
+          audit = json.loads(audit_path.read_text(encoding="utf-8"))
+
+          assert audit["build_version"] == "0.4.1"
+          assert audit["building_count"] >= 70000, audit["building_count"]
+          assert audit["source_rows"]["roads_osm"] >= 30000
+          assert audit["source_rows"]["railways_osm"] >= 1500
+          assert audit["ring_area_km2"] > 290
+          explicit = sum(v for k, v in audit["height_source_counts"].items() if k.startswith("explicit_"))
+          assert explicit >= 65000, audit["height_source_counts"]
+
+          fill_limit = 32768
+          function_count = 0
+          fill_commands = 0
+          max_fill_volume = 0
+          oversized = []
+          with zipfile.ZipFile(pack) as zf:
+              names = set(zf.namelist())
+              required = {
+                  "manifest.json",
+                  "functions/bj4/start.mcfunction",
+                  "functions/bj4/status.mcfunction",
+                  "functions/bj4/stop.mcfunction",
+                  "metadata/provenance_audit.json",
+              }
+              assert required <= names, sorted(required - names)
+              manifest = json.loads(zf.read("manifest.json"))
+              assert manifest["header"]["min_engine_version"] == [1, 21, 120]
+              assert manifest["header"]["version"] == [0, 4, 1]
+              for name in names:
+                  if not name.endswith(".mcfunction"):
+                      continue
+                  function_count += 1
+                  text = zf.read(name).decode("utf-8")
+                  lines = text.splitlines()
+                  if "/slices/" in name:
+                      assert len(lines) <= 420, (name, len(lines))
+                  for line in lines:
+                      if not line.startswith("fill "):
+                          continue
+                      fields = line.split()
+                      if len(fields) < 8:
+                          continue
+                      x1, y1, z1, x2, y2, z2 = map(int, fields[1:7])
+                      volume = (abs(x2-x1)+1) * (abs(y2-y1)+1) * (abs(z2-z1)+1)
+                      fill_commands += 1
+                      max_fill_volume = max(max_fill_volume, volume)
+                      if volume > fill_limit:
+                          oversized.append((name, line, volume))
+              assert not oversized, oversized[:3]
+
+          sha = hashlib.sha256(pack.read_bytes()).hexdigest()
+          validation = {
+              "filename": pack.name,
+              "bytes": pack.stat().st_size,
+              "sha256": sha,
+              "buildings": audit["building_count"],
+              "ring_area_km2": audit["ring_area_km2"],
+              "tiles": audit["tiles"],
+              "execution_slices": audit["execution_slices"],
+              "mcfunction_files": function_count,
+              "fill_commands": fill_commands,
+              "maximum_fill_volume": max_fill_volume,
+              "height_source_counts": audit["height_source_counts"],
+              "source_rows": audit["source_rows"],
+              "compiler_sha256": "65813bd717e1928139ccceaf4ca6bfca7b235f7a0aee7c41d5689ff0a3f649bd",
+              "stage1_artifact_sha256": "d8dc74603eb016927ea1e9a86be3cb2a73bc5fa6ed93036535ba0ee9b08b480f",
+          }
+          (out / "validation_report.json").write_text(
+              json.dumps(validation, ensure_ascii=False, indent=2), encoding="utf-8"
+          )
+          print(json.dumps(validation, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Upload completed RealGIS behavior pack
+        uses: actions/upload-artifact@v4
+        with:
+          name: Beijing_4Ring_1to1_Netease_Bedrock_RealGIS_v0.4.1
+          path: |
+            beijing_mc_stage2_output/Beijing_4Ring_1to1_Netease_Bedrock_RealGIS_v0.4.1.mcpack
+            beijing_mc_stage2_output/build_audit.json
+            beijing_mc_stage2_output/validation_report.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Beijing_4Ring_RealGIS_v0.4.1_Failure_Diagnostics
+          path: |
+            beijing_mc_stage2_output/
+            work/beijing_mc_stage2.py
+          if-no-files-found: ignore
+          retention-days: 7
